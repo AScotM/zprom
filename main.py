@@ -25,7 +25,7 @@ from typing import Any, Deque, Dict, Iterable, List, Optional, Tuple, Union
 
 
 APP_NAME = "zprom"
-APP_VERSION = "0.1.0"
+APP_VERSION = "0.2.0"
 
 RATE_METRICS = (
     "rx_bps",
@@ -228,6 +228,9 @@ class InterfaceState:
     flap_count: int = 0
     health: InterfaceHealth = field(default_factory=InterfaceHealth)
     anomaly_events_total: Dict[Tuple[str, str], int] = field(default_factory=dict)
+    flap_times: Deque[float] = field(default_factory=deque)
+    frozen_samples: int = 0
+    counter_resets: int = 0
 
 
 @dataclass(slots=True)
@@ -248,6 +251,9 @@ class ThresholdPolicy:
     flap_crit_count: int = 4
     cooldown_seconds: float = 10.0
     anomaly_freeze_baseline: bool = True
+    baseline_recovery_samples: int = 12
+    baseline_min_traffic_bps: float = 1024.0
+    health_event_max_age_seconds: float = 120.0
 
 
 @dataclass(slots=True)
@@ -404,11 +410,13 @@ class LinuxNetReader(SampleProvider):
         result: Dict[str, InterfaceSample] = {}
         for iface in names:
             identity = self.get_identity(iface, ipv6_map)
+            if iface not in counters:
+                continue
             result[iface] = InterfaceSample(
                 timestamp_wall=now_wall,
                 timestamp_mono=now_mono,
                 identity=identity,
-                counters=counters.get(iface, InterfaceCounters()),
+                counters=counters[iface],
             )
         return result
 
@@ -550,8 +558,15 @@ class SelfTestReader(SampleProvider):
 class RateCalculator:
 
     @staticmethod
-    def calculate(previous: Optional[InterfaceSample], current: InterfaceSample) -> InterfaceRates:
+    def has_counter_reset(previous: Optional[InterfaceSample], current: InterfaceSample) -> bool:
         if previous is None:
+            return False
+        fields = ("rx_bytes", "tx_bytes", "rx_packets", "tx_packets", "rx_errs", "tx_errs", "rx_drop", "tx_drop")
+        return any(getattr(current.counters, key) < getattr(previous.counters, key) for key in fields)
+
+    @staticmethod
+    def calculate(previous: Optional[InterfaceSample], current: InterfaceSample) -> InterfaceRates:
+        if previous is None or RateCalculator.has_counter_reset(previous, current):
             return InterfaceRates(elapsed=0.0)
         elapsed = current.timestamp_mono - previous.timestamp_mono
         if elapsed <= 0:
@@ -594,8 +609,9 @@ class EventStore:
             with sqlite3.connect(self.sqlite_path) as conn:
                 conn.execute(
                     """
-                    CREATE TABLE IF NOT EXISTS events (
-                        event_id INTEGER PRIMARY KEY,
+                    CREATE TABLE IF NOT EXISTS events_v2 (
+                        record_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        event_id INTEGER NOT NULL,
                         ts_wall REAL NOT NULL,
                         ts_mono REAL NOT NULL,
                         iface TEXT NOT NULL,
@@ -612,9 +628,9 @@ class EventStore:
                     )
                     """
                 )
-                conn.execute("CREATE INDEX IF NOT EXISTS idx_events_ts_wall ON events(ts_wall)")
-                conn.execute("CREATE INDEX IF NOT EXISTS idx_events_iface ON events(iface)")
-                conn.execute("CREATE INDEX IF NOT EXISTS idx_events_severity ON events(severity)")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_events_v2_ts_wall ON events_v2(ts_wall)")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_events_v2_iface ON events_v2(iface)")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_events_v2_severity ON events_v2(severity)")
                 conn.commit()
         except sqlite3.Error:
             logging.exception("failed to initialize sqlite store")
@@ -644,7 +660,7 @@ class EventStore:
             with sqlite3.connect(self.sqlite_path) as conn:
                 conn.execute(
                     """
-                    INSERT OR REPLACE INTO events (
+                    INSERT INTO events_v2 (
                         event_id, ts_wall, ts_mono, iface, severity, category, metric,
                         message, value, baseline_mean, baseline_stdev, zscore, ratio, tags_json
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -721,11 +737,14 @@ class AnomalyEngine:
         category = "normal"
         message = ""
 
-        if (math.isinf(ratio) and value > 0) or zscore >= self.policy.zscore_crit or ratio >= self.policy.spike_ratio_crit:
+        significant = value >= self.policy.baseline_min_traffic_bps if metric.endswith("bps") else value >= 1.0
+        spike_crit = significant and (zscore >= self.policy.zscore_crit or ratio >= self.policy.spike_ratio_crit)
+        spike_warn = significant and (zscore >= self.policy.zscore_warn or ratio >= self.policy.spike_ratio_warn)
+        if spike_crit:
             severity = "critical"
             category = "spike"
             message = f"{metric} spike detected on {iface}"
-        elif zscore >= self.policy.zscore_warn or ratio >= self.policy.spike_ratio_warn:
+        elif spike_warn:
             severity = "warning"
             category = "spike"
             message = f"{metric} elevated above baseline on {iface}"
@@ -898,7 +917,7 @@ class AnomalyEngine:
 class HealthEvaluator:
 
     @staticmethod
-    def from_state(state: InterfaceState, now_wall: float) -> InterfaceHealth:
+    def from_state(state: InterfaceState, now_wall: float, event_max_age: float = 120.0) -> InterfaceHealth:
         score = 0
         reasons: List[str] = []
 
@@ -920,7 +939,7 @@ class HealthEvaluator:
             score += 25
             reasons.append("drops")
 
-        recent = list(state.events)[-10:]
+        recent = [event for event in state.events if 0 <= now_wall - event.ts_wall <= event_max_age][-10:]
         for event in recent:
             if event.severity == "critical":
                 score += 40
@@ -996,6 +1015,8 @@ class PrometheusRenderer:
                 PrometheusRenderer.add_metric(lines, "zprom_interface_mtu", float(latest.identity.mtu or 0) if latest else 0.0, base_labels)
                 PrometheusRenderer.add_metric(lines, "zprom_interface_speed_mbps", float(latest.identity.speed or 0) if latest else 0.0, base_labels)
                 PrometheusRenderer.add_metric(lines, "zprom_interface_flap_count", float(item.flap_count), base_labels)
+                PrometheusRenderer.add_metric(lines, "zprom_interface_counter_resets_total", float(item.counter_resets), base_labels)
+                PrometheusRenderer.add_metric(lines, "zprom_interface_baseline_frozen_samples", float(item.frozen_samples), base_labels)
                 PrometheusRenderer.add_metric(lines, "zprom_interface_health_score", float(item.health.score), base_labels)
                 PrometheusRenderer.add_metric(lines, "zprom_interface_health_status", float(SEVERITY_SCORES.get(item.health.status, -1)), base_labels)
 
@@ -1023,7 +1044,7 @@ class PrometheusRenderer:
                 PrometheusRenderer.add_metric(lines, "zprom_rx_drops_per_second", rates.rx_drop_ps, base_labels)
                 PrometheusRenderer.add_metric(lines, "zprom_tx_drops_per_second", rates.tx_drop_ps, base_labels)
 
-            return "\n".join(lines) + "\n"
+            return MetricCatalog.annotate("\n".join(lines) + "\n")
 
 
 class MonitorState:
@@ -1043,6 +1064,8 @@ class MonitorState:
         self.last_tick_mono: Optional[float] = None
         self.mode = self.mode_name()
         self._removal_pending: List[str] = []
+        self.last_error: Optional[str] = None
+        self.last_success_wall: Optional[float] = None
 
     def mode_name(self) -> str:
         if self.config.selftest_mode:
@@ -1087,6 +1110,8 @@ class MonitorState:
                 "cycles": self.cycles,
                 "interfaces": len(self.interfaces),
                 "events_total": len(self.global_events),
+                "last_success_wall": self.last_success_wall,
+                "last_error": self.last_error,
                 "health": status_counts,
                 "last_tick_wall": self.last_tick_wall,
             }
@@ -1103,6 +1128,8 @@ class MonitorState:
             "recent_rates": list(item.recent_rates),
             "last_state_change": item.last_state_change,
             "flap_count": item.flap_count,
+            "counter_resets": item.counter_resets,
+            "frozen_samples": item.frozen_samples,
             "health": asdict(item.health),
             "anomaly_events_total": {
                 f"{metric}:{severity}": count
@@ -1124,6 +1151,8 @@ class MonitorState:
                     for iface, item in self.interfaces.items()
                 },
                 "events_total": len(self.global_events),
+                "last_success_wall": self.last_success_wall,
+                "last_error": self.last_error,
                 "last_tick_wall": self.last_tick_wall,
             }
 
@@ -1215,12 +1244,26 @@ class MonitorState:
         if rates.elapsed <= 0:
             return
         if self.config.policy.anomaly_freeze_baseline and events:
-            return
+            item.frozen_samples += 1
+            if item.frozen_samples < self.config.policy.baseline_recovery_samples:
+                return
+        else:
+            item.frozen_samples = 0
         item.baseline.push(rates)
+
+    def update_flap_history(self, item: InterfaceState, sample: InterfaceSample, previous: Optional[InterfaceSample]) -> None:
+        now = sample.timestamp_mono
+        window = self.config.policy.flap_window_seconds
+        while item.flap_times and now - item.flap_times[0] > window:
+            item.flap_times.popleft()
+        if previous is not None and previous.identity.operstate != sample.identity.operstate:
+            item.flap_times.append(now)
+            item.last_state_change = now
+        item.flap_count = len(item.flap_times)
 
     def update(self) -> None:
         selected = self.selected_interfaces()
-        samples = self.reader.collect(selected if selected else None)
+        samples = self.reader.collect(selected)
         with self.lock:
             for iface, sample in samples.items():
                 item = self.interfaces.setdefault(
@@ -1236,16 +1279,12 @@ class MonitorState:
                 rates = RateCalculator.calculate(prev, sample)
                 item.latest_rates = rates
 
-                if prev is not None and prev.identity.operstate != sample.identity.operstate:
-                    now = sample.timestamp_mono
-                    if item.last_state_change is not None:
-                        if (now - item.last_state_change) <= self.config.policy.flap_window_seconds:
-                            item.flap_count += 1
-                        else:
-                            item.flap_count = 1
-                    else:
-                        item.flap_count = 1
-                    item.last_state_change = now
+                self.update_flap_history(item, sample, prev)
+                if RateCalculator.has_counter_reset(prev, sample):
+                    item.counter_resets += 1
+                    item.baseline = InterfaceBaseline()
+                    item.metric_status.clear()
+                    item.frozen_samples = 0
 
                 if rates.elapsed > 0:
                     item.recent_rates.append({
@@ -1264,7 +1303,7 @@ class MonitorState:
                     self.apply_events(item, events)
                     self.maybe_update_baseline(item, rates, events)
 
-                item.health = HealthEvaluator.from_state(item, sample.timestamp_wall)
+                item.health = HealthEvaluator.from_state(item, sample.timestamp_wall, self.config.policy.health_event_max_age_seconds)
 
             current_interfaces = set(samples.keys())
             to_remove = [iface for iface in list(self.interfaces.keys()) if iface not in current_interfaces]
@@ -1274,6 +1313,8 @@ class MonitorState:
             self.cycles += 1
             self.last_tick_wall = time.time()
             self.last_tick_mono = time.monotonic()
+            self.last_success_wall = self.last_tick_wall
+            self.last_error = None
 
 
 class MonitorWorker:
@@ -1302,7 +1343,9 @@ class MonitorWorker:
                 self.state.update()
             except Exception:
                 logging.exception("monitor update failed")
-                time.sleep(1.0)
+                with self.state.lock:
+                    self.state.last_error = "monitor update failed"
+                self._stop.wait(min(1.0, interval))
             elapsed = time.monotonic() - started
             remaining = interval - elapsed
             if remaining > 0:
@@ -1398,7 +1441,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/readyz":
-            ready = state.cycles > 0
+            ready = state.cycles > 0 and state.last_error is None and state.last_tick_mono is not None and (time.monotonic() - state.last_tick_mono) <= max(10.0, state.config.interval * 3)
             code = HTTPStatus.OK if ready else HTTPStatus.SERVICE_UNAVAILABLE
             JsonResponse.send(self, code, {"ready": ready, "cycles": state.cycles})
             return
@@ -1441,6 +1484,14 @@ class ApiHandler(BaseHTTPRequestHandler):
                 JsonResponse.send(self, HTTPStatus.BAD_REQUEST, {"error": "invalid limit"})
                 return
             JsonResponse.send(self, HTTPStatus.OK, {"events": state.list_events(iface=iface, severity=severity, limit=limit)})
+            return
+
+        if path == "/debug/diagnostics":
+            JsonResponse.send(self, HTTPStatus.OK, RuntimeDiagnostics.summarize(state))
+            return
+
+        if path == "/debug/metrics-catalog":
+            JsonResponse.send(self, HTTPStatus.OK, {"metrics": MetricCatalog.describe()})
             return
 
         if path == "/debug/config":
@@ -1499,6 +1550,174 @@ class ConsoleRenderer:
                     f"{len(item.events):>8}"
                 )
             return "\n".join(lines)
+
+
+
+class ConfigurationAudit:
+
+    @staticmethod
+    def validate_policy(policy: ThresholdPolicy) -> List[str]:
+        errors: List[str] = []
+        if policy.min_baseline_samples < 2:
+            errors.append("min_baseline_samples must be at least 2")
+        if policy.spike_ratio_warn <= 1:
+            errors.append("spike_ratio_warn must exceed 1")
+        if policy.spike_ratio_crit <= policy.spike_ratio_warn:
+            errors.append("spike_ratio_crit must exceed spike_ratio_warn")
+        if not (0 < policy.drop_ratio_crit < policy.drop_ratio_warn < 1):
+            errors.append("drop ratios must satisfy 0 < critical < warning < 1")
+        if policy.zscore_crit <= policy.zscore_warn or policy.zscore_warn <= 0:
+            errors.append("z-score thresholds must be positive and increasing")
+        if policy.flap_crit_count <= policy.flap_warn_count:
+            errors.append("flap critical count must exceed warning count")
+        if policy.flap_window_seconds <= 0:
+            errors.append("flap window must be positive")
+        if policy.cooldown_seconds < 0:
+            errors.append("cooldown must not be negative")
+        if policy.error_rate_warn < 0 or policy.error_rate_crit < policy.error_rate_warn:
+            errors.append("error rate thresholds must be nonnegative and increasing")
+        if policy.drop_rate_warn < 0 or policy.drop_rate_crit < policy.drop_rate_warn:
+            errors.append("drop rate thresholds must be nonnegative and increasing")
+        return errors
+
+    @staticmethod
+    def validate_config(config: MonitorConfig) -> List[str]:
+        errors = ConfigurationAudit.validate_policy(config.policy)
+        if config.interval <= 0 or not math.isfinite(config.interval):
+            errors.append("interval must be finite and positive")
+        if not (1 <= config.bind_port <= 65535):
+            errors.append("bind_port must be between 1 and 65535")
+        if config.replay_path and config.selftest_mode:
+            errors.append("replay and selftest modes cannot be enabled together")
+        if config.replay_speed <= 0 or not math.isfinite(config.replay_speed):
+            errors.append("replay_speed must be finite and positive")
+        if config.policy.baseline_recovery_samples < 1:
+            errors.append("baseline_recovery_samples must be positive")
+        if not math.isfinite(config.policy.baseline_min_traffic_bps):
+            errors.append("baseline_min_traffic_bps must be finite")
+        if not math.isfinite(config.policy.health_event_max_age_seconds):
+            errors.append("health_event_max_age_seconds must be finite")
+        return errors
+
+
+class RuntimeDiagnostics:
+
+    @staticmethod
+    def summarize(state: MonitorState) -> Dict[str, Any]:
+        with state.lock:
+            active = 0
+            resets = 0
+            frozen = 0
+            for item in state.interfaces.values():
+                if item.latest and item.latest.identity.operstate == "up":
+                    active += 1
+                resets += item.counter_resets
+                frozen += item.frozen_samples
+            return {
+                "version": APP_VERSION,
+                "mode": state.mode,
+                "interfaces_tracked": len(state.interfaces),
+                "interfaces_up": active,
+                "counter_resets": resets,
+                "frozen_baseline_samples": frozen,
+                "last_error": state.last_error,
+                "last_success_wall": state.last_success_wall,
+                "sampling_interval_seconds": state.config.interval,
+                "cycles": state.cycles,
+            }
+
+    @staticmethod
+    def check_host() -> Dict[str, Any]:
+        proc = Path("/proc/net/dev")
+        sysnet = Path("/sys/class/net")
+        return {
+            "proc_net_dev_exists": proc.is_file(),
+            "proc_net_dev_readable": TextReader.read_text(proc) is not None,
+            "sys_class_net_exists": sysnet.is_dir(),
+            "python_version": sys.version.split()[0],
+            "platform": sys.platform,
+            "monotonic_clock": time.monotonic(),
+        }
+
+
+class SampleValidation:
+
+    @staticmethod
+    def check_counters(counters: InterfaceCounters) -> List[str]:
+        problems: List[str] = []
+        for name in ("rx_bytes", "tx_bytes", "rx_packets", "tx_packets", "rx_errs", "tx_errs", "rx_drop", "tx_drop"):
+            if getattr(counters, name) < 0:
+                problems.append(f"negative counter: {name}")
+        return problems
+
+    @staticmethod
+    def check_sample(sample: InterfaceSample) -> List[str]:
+        problems = SampleValidation.check_counters(sample.counters)
+        if not sample.identity.name:
+            problems.append("empty interface name")
+        if sample.timestamp_mono < 0:
+            problems.append("invalid monotonic timestamp")
+        if sample.identity.mtu is not None and sample.identity.mtu <= 0:
+            problems.append("invalid mtu")
+        return problems
+
+
+class MetricCatalog:
+
+    METRIC_TYPES = {
+        "zprom_up": "gauge",
+        "zprom_scrape_generation_timestamp_seconds": "gauge",
+        "zprom_uptime_seconds": "gauge",
+        "zprom_cycles_total": "counter",
+        "zprom_interfaces_total": "gauge",
+        "zprom_interface_up": "gauge",
+        "zprom_interface_carrier": "gauge",
+        "zprom_interface_mtu": "gauge",
+        "zprom_interface_speed_mbps": "gauge",
+        "zprom_interface_flap_count": "gauge",
+        "zprom_interface_counter_resets_total": "counter",
+        "zprom_interface_baseline_frozen_samples": "gauge",
+        "zprom_interface_health_score": "gauge",
+        "zprom_interface_health_status": "gauge",
+        "zprom_observed_value": "gauge",
+        "zprom_baseline_mean": "gauge",
+        "zprom_baseline_stdev": "gauge",
+        "zprom_zscore": "gauge",
+        "zprom_ratio": "gauge",
+        "zprom_anomaly_flag": "gauge",
+        "zprom_anomaly_severity": "gauge",
+        "zprom_anomaly_events_total": "counter",
+        "zprom_rx_bytes_per_second": "gauge",
+        "zprom_tx_bytes_per_second": "gauge",
+        "zprom_rx_packets_per_second": "gauge",
+        "zprom_tx_packets_per_second": "gauge",
+        "zprom_rx_errors_per_second": "gauge",
+        "zprom_tx_errors_per_second": "gauge",
+        "zprom_rx_drops_per_second": "gauge",
+        "zprom_tx_drops_per_second": "gauge",
+    }
+
+    @classmethod
+    def describe(cls) -> List[Dict[str, str]]:
+        return [{"name": name, "type": kind} for name, kind in sorted(cls.METRIC_TYPES.items())]
+
+    @classmethod
+    def annotate(cls, exposition: str) -> str:
+        lines: List[str] = []
+        declared: set[str] = set()
+        for line in exposition.splitlines():
+            if line.startswith("# TYPE "):
+                parts = line.split()
+                if len(parts) >= 4:
+                    declared.add(parts[2])
+            if line and not line.startswith("#"):
+                name = line.split("{", 1)[0].split(" ", 1)[0]
+                if name in cls.METRIC_TYPES and name not in declared:
+                    lines.append(f"# HELP {name} zprom exported {name.replace('_', ' ')}")
+                    lines.append(f"# TYPE {name} {cls.METRIC_TYPES[name]}")
+                    declared.add(name)
+            lines.append(line)
+        return "\n".join(lines) + "\n"
 
 
 def first(values: Optional[List[str]]) -> Optional[str]:
@@ -1616,6 +1835,9 @@ def merge_config(args: argparse.Namespace, data: Dict[str, Any]) -> MonitorConfi
         flap_crit_count=int(policy_data.get("flap_crit_count", args.flap_crit_count)),
         cooldown_seconds=float(policy_data.get("cooldown_seconds", args.cooldown_seconds)),
         anomaly_freeze_baseline=bool(policy_data.get("anomaly_freeze_baseline", args.anomaly_freeze_baseline)),
+        baseline_recovery_samples=validate_positive_int(int(policy_data.get("baseline_recovery_samples", args.baseline_recovery_samples)), "baseline_recovery_samples"),
+        baseline_min_traffic_bps=validate_positive_float(float(policy_data.get("baseline_min_traffic_bps", args.baseline_min_traffic_bps)), "baseline_min_traffic_bps"),
+        health_event_max_age_seconds=validate_positive_float(float(policy_data.get("health_event_max_age_seconds", args.health_event_max_age_seconds)), "health_event_max_age_seconds"),
     )
 
     include = data.get("include")
@@ -1684,6 +1906,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--flap-crit-count", type=int, default=4)
     parser.add_argument("--cooldown-seconds", type=float, default=10.0)
     parser.add_argument("--anomaly-freeze-baseline", action="store_true")
+    parser.add_argument("--baseline-recovery-samples", type=int, default=12)
+    parser.add_argument("--baseline-min-traffic-bps", type=float, default=1024.0)
+    parser.add_argument("--health-event-max-age-seconds", type=float, default=120.0)
     parser.add_argument("--debug", action="store_true")
     return parser
 
@@ -1714,6 +1939,9 @@ def main() -> int:
     try:
         config_data = load_config_from_file(args.config)
         config = merge_config(args, config_data)
+        errors = ConfigurationAudit.validate_config(config)
+        if errors:
+            raise ValueError("; ".join(errors))
         config.interval = adjust_runtime_interval(config)
         reader = create_reader(config)
     except Exception as exc:
@@ -1726,8 +1954,12 @@ def main() -> int:
     install_signal_handlers(stop)
 
     ApiHandler.state_ref = state
-    server = ThreadingHTTPServer((config.bind_host, config.bind_port), ApiHandler)
-    server.allow_reuse_address = True
+    try:
+        server = ThreadingHTTPServer((config.bind_host, config.bind_port), ApiHandler)
+    except OSError as exc:
+        logging.error("cannot bind exporter: %s", exc)
+        return 1
+    server.daemon_threads = True
     server_thread = threading.Thread(target=server.serve_forever, name="api-server", daemon=True)
 
     worker.start()
