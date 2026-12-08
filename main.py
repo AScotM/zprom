@@ -7,6 +7,8 @@ import fcntl
 import json
 import logging
 import math
+import os
+import statistics
 import random
 import signal
 import socket
@@ -25,7 +27,7 @@ from typing import Any, Deque, Dict, Iterable, List, Optional, Tuple, Union
 
 
 APP_NAME = "zprom"
-APP_VERSION = "0.2.0"
+APP_VERSION = "1.0.0"
 
 RATE_METRICS = (
     "rx_bps",
@@ -66,6 +68,8 @@ class InterfaceCounters:
 @dataclass(slots=True)
 class InterfaceIdentity:
     name: str
+    ifindex: Optional[int] = None
+    iflink: Optional[int] = None
     operstate: str = "unknown"
     carrier: Optional[int] = None
     mtu: Optional[int] = None
@@ -99,6 +103,7 @@ class InterfaceRates:
 
 @dataclass(slots=True)
 class RollingStats:
+    window: Deque[float] = field(default_factory=lambda: deque(maxlen=256))
     count: int = 0
     mean: float = 0.0
     m2: float = 0.0
@@ -106,22 +111,12 @@ class RollingStats:
     maximum: float = 0.0
 
     def push(self, value: float) -> None:
-        if self.count == 0:
-            self.count = 1
-            self.mean = value
-            self.m2 = 0.0
-            self.minimum = value
-            self.maximum = value
-            return
-        self.count += 1
-        delta = value - self.mean
-        self.mean += delta / self.count
-        delta2 = value - self.mean
-        self.m2 += delta * delta2
-        if value < self.minimum:
-            self.minimum = value
-        if value > self.maximum:
-            self.maximum = value
+        self.window.append(value)
+        self.count = len(self.window)
+        self.mean = statistics.fmean(self.window)
+        self.m2 = sum((x - self.mean) ** 2 for x in self.window)
+        self.minimum = min(self.window)
+        self.maximum = max(self.window)
 
     @property
     def variance(self) -> float:
@@ -184,7 +179,7 @@ class MetricStatus:
     baseline_mean: float = 0.0
     baseline_stdev: float = 0.0
     zscore: float = 0.0
-    ratio: float = 1.0
+    ratio: Optional[float] = 1.0
     severity: str = "healthy"
     category: str = "normal"
 
@@ -203,7 +198,7 @@ class AnomalyEvent:
     baseline_mean: float
     baseline_stdev: float
     zscore: float
-    ratio: float
+    ratio: Optional[float]
     tags: List[str] = field(default_factory=list)
 
 
@@ -274,6 +269,7 @@ class MonitorConfig:
     selftest_interfaces: int = 3
     selftest_seed: int = 1337
     debug_console: bool = False
+    debug_api: bool = False
     policy: ThresholdPolicy = field(default_factory=ThresholdPolicy)
 
 
@@ -330,7 +326,7 @@ class LinuxNetReader(SampleProvider):
         result: Dict[str, InterfaceCounters] = {}
         text = TextReader.read_text(self.proc_net_dev)
         if not text:
-            return result
+            raise OSError("network counters unavailable")
         for line in text.splitlines()[2:]:
             if ":" not in line:
                 continue
@@ -391,6 +387,8 @@ class LinuxNetReader(SampleProvider):
         base = self.sys_net / iface
         return InterfaceIdentity(
             name=iface,
+            ifindex=TextReader.read_int(base / "ifindex"),
+            iflink=TextReader.read_int(base / "iflink"),
             operstate=TextReader.read_text(base / "operstate") or "unknown",
             carrier=TextReader.read_int(base / "carrier"),
             mtu=TextReader.read_int(base / "mtu"),
@@ -427,6 +425,8 @@ class ReplayReader(SampleProvider):
         self.path = Path(path)
         self.frames = self._load_frames()
         self.index = 0
+        self.frame_interval = 2.0
+        self.clock_origin = time.monotonic()
 
     def _load_frames(self) -> List[Dict[str, Any]]:
         if not self.path.exists():
@@ -446,7 +446,7 @@ class ReplayReader(SampleProvider):
         frame = self.frames[self.index % len(self.frames)]
         self.index += 1
         now_wall = time.time()
-        now_mono = time.monotonic()
+        now_mono = self.clock_origin + self.index * self.frame_interval
         result: Dict[str, InterfaceSample] = {}
         selected_set = set(selected) if selected is not None else None
         interfaces = frame.get("interfaces", {})
@@ -533,8 +533,8 @@ class SelfTestReader(SampleProvider):
                 mtu=1500,
                 speed=1000,
                 duplex="full",
-                mac=f"02:00:00:{self.rng.randint(0,255):02x}:{self.rng.randint(0,255):02x}:{self.rng.randint(0,255):02x}",
-                ipv4=f"10.0.0.{self.rng.randint(2, 250)}",
+                mac=f"02:00:00:00:00:{self.names.index(iface)+1:02x}",
+                ipv4=f"10.0.0.{self.names.index(iface)+2}",
                 ipv6=[],
             )
             result[iface] = InterfaceSample(
@@ -561,6 +561,8 @@ class RateCalculator:
     def has_counter_reset(previous: Optional[InterfaceSample], current: InterfaceSample) -> bool:
         if previous is None:
             return False
+        if (previous.identity.ifindex, previous.identity.iflink, previous.identity.mac) != (current.identity.ifindex, current.identity.iflink, current.identity.mac):
+            return True
         fields = ("rx_bytes", "tx_bytes", "rx_packets", "tx_packets", "rx_errs", "tx_errs", "rx_drop", "tx_drop")
         return any(getattr(current.counters, key) < getattr(previous.counters, key) for key in fields)
 
@@ -623,7 +625,7 @@ class EventStore:
                         baseline_mean REAL NOT NULL,
                         baseline_stdev REAL NOT NULL,
                         zscore REAL NOT NULL,
-                        ratio REAL NOT NULL,
+                        ratio REAL,
                         tags_json TEXT NOT NULL
                     )
                     """
@@ -644,7 +646,7 @@ class EventStore:
         if not self.jsonl_path:
             return
         record = asdict(event)
-        line = json.dumps(record, ensure_ascii=False) + "\n"
+        line = json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n"
         try:
             parent = Path(self.jsonl_path).expanduser().resolve().parent
             parent.mkdir(parents=True, exist_ok=True)
@@ -719,7 +721,7 @@ class AnomalyEngine:
                 baseline_stdev=baseline.stdev,
                 zscore=0.0,
                 ratio=1.0,
-                severity="healthy",
+                severity="unknown",
                 category="warming",
             ), None
 
@@ -728,7 +730,7 @@ class AnomalyEngine:
         if mean > 0:
             ratio = value / mean
         elif value > 0:
-            ratio = float("inf")
+            ratio = None
         else:
             ratio = 1.0
         zscore = ((value - mean) / stdev) if stdev > 0 else 0.0
@@ -738,8 +740,8 @@ class AnomalyEngine:
         message = ""
 
         significant = value >= self.policy.baseline_min_traffic_bps if metric.endswith("bps") else value >= 1.0
-        spike_crit = significant and (zscore >= self.policy.zscore_crit or ratio >= self.policy.spike_ratio_crit)
-        spike_warn = significant and (zscore >= self.policy.zscore_warn or ratio >= self.policy.spike_ratio_warn)
+        spike_crit = significant and (zscore >= self.policy.zscore_crit or (ratio is None or ratio >= self.policy.spike_ratio_crit))
+        spike_warn = significant and (zscore >= self.policy.zscore_warn or (ratio is None or ratio >= self.policy.spike_ratio_warn))
         if spike_crit:
             severity = "critical"
             category = "spike"
@@ -748,11 +750,11 @@ class AnomalyEngine:
             severity = "warning"
             category = "spike"
             message = f"{metric} elevated above baseline on {iface}"
-        elif mean > 0 and not math.isinf(ratio) and ratio <= self.policy.drop_ratio_crit:
+        elif mean >= (self.policy.baseline_min_traffic_bps if metric.endswith("bps") else 1.0) and ratio is not None and ratio <= self.policy.drop_ratio_crit:
             severity = "critical"
             category = "drop"
             message = f"{metric} dropped sharply on {iface}"
-        elif mean > 0 and not math.isinf(ratio) and ratio <= self.policy.drop_ratio_warn:
+        elif mean >= (self.policy.baseline_min_traffic_bps if metric.endswith("bps") else 1.0) and ratio is not None and ratio <= self.policy.drop_ratio_warn:
             severity = "warning"
             category = "drop"
             message = f"{metric} below baseline on {iface}"
@@ -885,7 +887,7 @@ class AnomalyEngine:
         baseline_mean: float,
         baseline_stdev: float,
         zscore: float,
-        ratio: float,
+        ratio: Optional[float],
         tags: Optional[List[str]] = None,
     ) -> Optional[AnomalyEvent]:
         key = (iface, category, metric)
@@ -924,7 +926,7 @@ class HealthEvaluator:
         latest = state.latest
         rates = state.latest_rates
 
-        if latest is None or rates is None:
+        if latest is None or rates is None or rates.elapsed <= 0:
             return InterfaceHealth(status="unknown", score=0, reasons=["no sample"], last_evaluated_wall=now_wall)
 
         if latest.identity.operstate not in {"up", "unknown"}:
@@ -939,12 +941,13 @@ class HealthEvaluator:
             score += 25
             reasons.append("drops")
 
-        recent = [event for event in state.events if 0 <= now_wall - event.ts_wall <= event_max_age][-10:]
-        for event in recent:
-            if event.severity == "critical":
+        for metric, status in state.metric_status.items():
+            if status.severity == "critical":
                 score += 40
-            elif event.severity == "warning":
+                reasons.append(metric)
+            elif status.severity == "warning":
                 score += 15
+                reasons.append(metric)
 
         if state.flap_count >= 4:
             score += 40
@@ -960,7 +963,7 @@ class HealthEvaluator:
         else:
             status = "healthy"
 
-        return InterfaceHealth(status=status, score=score, reasons=sorted(set(reasons)), last_evaluated_wall=now_wall)
+        return InterfaceHealth(status=status, score=min(score, 100), reasons=sorted(set(reasons)), last_evaluated_wall=now_wall)
 
 
 class PrometheusRenderer:
@@ -978,10 +981,8 @@ class PrometheusRenderer:
 
     @staticmethod
     def add_metric(lines: List[str], name: str, value: float, labels: Optional[Dict[str, Any]] = None) -> None:
-        if math.isnan(value):
+        if value is None or not math.isfinite(value):
             return
-        if math.isinf(value):
-            value = 0.0
         label_part = PrometheusRenderer.format_labels(labels or {})
         lines.append(f"{name}{label_part} {value}")
 
@@ -991,7 +992,10 @@ class PrometheusRenderer:
             lines: List[str] = []
             lines.append("# HELP zprom_up Exporter health state")
             lines.append("# TYPE zprom_up gauge")
-            lines.append("zprom_up 1")
+            lines.append(f"zprom_up {int(state.ready())}")
+            lines.append(f"zprom_collection_errors_total {state.collection_errors}")
+            lines.append(f"zprom_collection_duration_seconds {state.collection_duration}")
+            lines.append(f"zprom_events_total {state.events_total}")
             lines.append("# HELP zprom_scrape_generation_timestamp_seconds Export generation timestamp")
             lines.append("# TYPE zprom_scrape_generation_timestamp_seconds gauge")
             lines.append(f"zprom_scrape_generation_timestamp_seconds {time.time()}")
@@ -1011,23 +1015,29 @@ class PrometheusRenderer:
                 rates = item.latest_rates or InterfaceRates()
 
                 PrometheusRenderer.add_metric(lines, "zprom_interface_up", 1.0 if latest and latest.identity.operstate == "up" else 0.0, base_labels)
-                PrometheusRenderer.add_metric(lines, "zprom_interface_carrier", float(latest.identity.carrier or 0) if latest else 0.0, base_labels)
-                PrometheusRenderer.add_metric(lines, "zprom_interface_mtu", float(latest.identity.mtu or 0) if latest else 0.0, base_labels)
-                PrometheusRenderer.add_metric(lines, "zprom_interface_speed_mbps", float(latest.identity.speed or 0) if latest else 0.0, base_labels)
+                PrometheusRenderer.add_metric(lines, "zprom_interface_carrier", latest.identity.carrier if latest else None, base_labels)
+                PrometheusRenderer.add_metric(lines, "zprom_interface_mtu", latest.identity.mtu if latest else None, base_labels)
+                PrometheusRenderer.add_metric(lines, "zprom_interface_speed_mbps", latest.identity.speed if latest and latest.identity.speed and latest.identity.speed > 0 else None, base_labels)
                 PrometheusRenderer.add_metric(lines, "zprom_interface_flap_count", float(item.flap_count), base_labels)
                 PrometheusRenderer.add_metric(lines, "zprom_interface_counter_resets_total", float(item.counter_resets), base_labels)
                 PrometheusRenderer.add_metric(lines, "zprom_interface_baseline_frozen_samples", float(item.frozen_samples), base_labels)
                 PrometheusRenderer.add_metric(lines, "zprom_interface_health_score", float(item.health.score), base_labels)
                 PrometheusRenderer.add_metric(lines, "zprom_interface_health_status", float(SEVERITY_SCORES.get(item.health.status, -1)), base_labels)
 
+                if latest:
+                    for counter, value in asdict(latest.counters).items():
+                        PrometheusRenderer.add_metric(lines, f"zprom_interface_{counter}_total", value, base_labels)
+                PrometheusRenderer.add_metric(lines, "zprom_interface_sample_valid", int(rates.elapsed > 0), base_labels)
                 for metric in RATE_METRICS:
-                    status = item.metric_status.get(metric, MetricStatus())
+                    if metric not in item.metric_status:
+                        continue
+                    status = item.metric_status[metric]
                     labels = {"iface": iface, "metric": metric}
                     PrometheusRenderer.add_metric(lines, "zprom_observed_value", status.value, labels)
                     PrometheusRenderer.add_metric(lines, "zprom_baseline_mean", status.baseline_mean, labels)
                     PrometheusRenderer.add_metric(lines, "zprom_baseline_stdev", status.baseline_stdev, labels)
                     PrometheusRenderer.add_metric(lines, "zprom_zscore", status.zscore, labels)
-                    PrometheusRenderer.add_metric(lines, "zprom_ratio", status.ratio if math.isfinite(status.ratio) else 0.0, labels)
+                    PrometheusRenderer.add_metric(lines, "zprom_ratio", status.ratio, labels)
                     PrometheusRenderer.add_metric(lines, "zprom_anomaly_flag", 1.0 if status.severity in {"warning", "critical"} else 0.0, labels)
                     PrometheusRenderer.add_metric(lines, "zprom_anomaly_severity", float(SEVERITY_SCORES.get(status.severity, -1)), labels)
 
@@ -1035,6 +1045,8 @@ class PrometheusRenderer:
                     labels = {"iface": iface, "metric": metric, "severity": severity}
                     PrometheusRenderer.add_metric(lines, "zprom_anomaly_events_total", float(count), labels)
 
+                if rates.elapsed <= 0:
+                    continue
                 PrometheusRenderer.add_metric(lines, "zprom_rx_bytes_per_second", rates.rx_bps, base_labels)
                 PrometheusRenderer.add_metric(lines, "zprom_tx_bytes_per_second", rates.tx_bps, base_labels)
                 PrometheusRenderer.add_metric(lines, "zprom_rx_packets_per_second", rates.rx_pps, base_labels)
@@ -1060,12 +1072,20 @@ class MonitorState:
         self.global_events: Deque[AnomalyEvent] = deque(maxlen=config.global_event_history)
         self.lock = threading.RLock()
         self.cycles = 0
+        self.events_total = 0
+        self.collection_errors = 0
+        self.collection_duration = 0.0
         self.last_tick_wall: Optional[float] = None
         self.last_tick_mono: Optional[float] = None
         self.mode = self.mode_name()
         self._removal_pending: List[str] = []
         self.last_error: Optional[str] = None
         self.last_success_wall: Optional[float] = None
+
+    def ready(self) -> bool:
+        with self.lock:
+            return (self.last_error is None and self.last_tick_mono is not None
+                    and time.monotonic() - self.last_tick_mono <= max(10, self.config.interval * 3))
 
     def mode_name(self) -> str:
         if self.config.selftest_mode:
@@ -1081,8 +1101,8 @@ class MonitorState:
             names = []
             frames = getattr(self.reader, "frames", None)
             if frames and isinstance(frames, list):
-                first_frame = frames[0]
-                interfaces = first_frame.get("interfaces", {}) if isinstance(first_frame, dict) else {}
+                frame = frames[self.reader.index % len(frames)]
+                interfaces = frame.get("interfaces", {}) if isinstance(frame, dict) else {}
                 if isinstance(interfaces, dict):
                     names = sorted(interfaces.keys())
         elif isinstance(self.reader, LinuxNetReader):
@@ -1109,7 +1129,7 @@ class MonitorState:
                 "uptime": time.monotonic() - self.started_mono,
                 "cycles": self.cycles,
                 "interfaces": len(self.interfaces),
-                "events_total": len(self.global_events),
+                "events_total": self.events_total,
                 "last_success_wall": self.last_success_wall,
                 "last_error": self.last_error,
                 "health": status_counts,
@@ -1150,7 +1170,7 @@ class MonitorState:
                     iface: self.interface_snapshot(iface, item)
                     for iface, item in self.interfaces.items()
                 },
-                "events_total": len(self.global_events),
+                "events_total": self.events_total,
                 "last_success_wall": self.last_success_wall,
                 "last_error": self.last_error,
                 "last_tick_wall": self.last_tick_wall,
@@ -1236,6 +1256,7 @@ class MonitorState:
         for event in events:
             item.events.append(event)
             self.global_events.append(event)
+            self.events_total += 1
             key = (event.metric, event.severity)
             item.anomaly_events_total[key] = item.anomaly_events_total.get(key, 0) + 1
             self.store.append(event)
@@ -1243,7 +1264,10 @@ class MonitorState:
     def maybe_update_baseline(self, item: InterfaceState, rates: InterfaceRates, events: List[AnomalyEvent]) -> None:
         if rates.elapsed <= 0:
             return
-        if self.config.policy.anomaly_freeze_baseline and events:
+        if self.config.policy.anomaly_freeze_baseline and any(
+            status.severity in {"warning", "critical"}
+            for status in item.metric_status.values()
+        ):
             item.frozen_samples += 1
             if item.frozen_samples < self.config.policy.baseline_recovery_samples:
                 return
@@ -1264,6 +1288,9 @@ class MonitorState:
     def update(self) -> None:
         selected = self.selected_interfaces()
         samples = self.reader.collect(selected)
+        for sample in samples.values():
+            if SampleValidation.check_sample(sample):
+                raise ValueError("invalid network sample")
         with self.lock:
             for iface, sample in samples.items():
                 item = self.interfaces.setdefault(
@@ -1345,8 +1372,11 @@ class MonitorWorker:
                 logging.exception("monitor update failed")
                 with self.state.lock:
                     self.state.last_error = "monitor update failed"
+                    self.state.collection_errors += 1
                 self._stop.wait(min(1.0, interval))
             elapsed = time.monotonic() - started
+            with self.state.lock:
+                self.state.collection_duration = elapsed
             remaining = interval - elapsed
             if remaining > 0:
                 self._stop.wait(remaining)
@@ -1357,7 +1387,7 @@ class JsonResponse:
     @staticmethod
     def send(handler: BaseHTTPRequestHandler, code: int, payload: Any) -> None:
         try:
-            body = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+            body = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
         except (TypeError, ValueError, OverflowError) as e:
             error_body = json.dumps({"error": "serialization failed", "detail": str(e)}).encode("utf-8")
             handler.send_response(HTTPStatus.INTERNAL_SERVER_ERROR)
@@ -1390,6 +1420,10 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     state_ref: Optional[MonitorState] = None
 
+    def setup(self) -> None:
+        self.request.settimeout(5.0)
+        super().setup()
+
     def log_message(self, format: str, *args: Any) -> None:
         logging.info("%s - %s", self.address_string(), format % args)
 
@@ -1401,7 +1435,11 @@ class ApiHandler(BaseHTTPRequestHandler):
 
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
-        query = urllib.parse.parse_qs(parsed.query)
+        try:
+            query = urllib.parse.parse_qs(parsed.query, max_num_fields=64)
+        except ValueError:
+            JsonResponse.send(self, HTTPStatus.BAD_REQUEST, {"error": "too many query fields"})
+            return
         segments = [segment for segment in path.split("/") if segment]
 
         if path == "/":
@@ -1444,6 +1482,10 @@ class ApiHandler(BaseHTTPRequestHandler):
             ready = state.cycles > 0 and state.last_error is None and state.last_tick_mono is not None and (time.monotonic() - state.last_tick_mono) <= max(10.0, state.config.interval * 3)
             code = HTTPStatus.OK if ready else HTTPStatus.SERVICE_UNAVAILABLE
             JsonResponse.send(self, code, {"ready": ready, "cycles": state.cycles})
+            return
+
+        if path.startswith("/debug/") and not state.config.debug_api:
+            JsonResponse.send(self, HTTPStatus.NOT_FOUND, {"error": "debug API disabled"})
             return
 
         if path == "/debug/status":
@@ -1526,7 +1568,10 @@ class ConsoleRenderer:
         with state.lock:
             lines: List[str] = []
             ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
-            lines.append(f"{APP_NAME} {APP_VERSION} time={ts} cycles={state.cycles} mode={state.mode}")
+            heading = f"ZPROM / NETWORK OBSERVATORY  {APP_VERSION}  |  {ts}  |  {state.mode}  |  cycles={state.cycles}"
+            if sys.stdout.isatty() and not os.getenv("NO_COLOR"):
+                heading = "\033[38;5;110m" + heading + "\033[0m"
+            lines.append(heading)
             lines.append(
                 f"{'IFACE':<12} {'STATE':<12} {'HEALTH':<10} {'SCORE':>6} {'RX':>14} {'TX':>14} {'RX_Z':>8} {'TX_Z':>8} {'EVENTS':>8}"
             )
@@ -1578,6 +1623,9 @@ class ConfigurationAudit:
             errors.append("error rate thresholds must be nonnegative and increasing")
         if policy.drop_rate_warn < 0 or policy.drop_rate_crit < policy.drop_rate_warn:
             errors.append("drop rate thresholds must be nonnegative and increasing")
+        for key, value in asdict(policy).items():
+            if isinstance(value, float) and not math.isfinite(value):
+                errors.append(f"{key} must be finite")
         return errors
 
     @staticmethod
@@ -1703,21 +1751,23 @@ class MetricCatalog:
 
     @classmethod
     def annotate(cls, exposition: str) -> str:
-        lines: List[str] = []
-        declared: set[str] = set()
+        families: Dict[str, List[str]] = {}
         for line in exposition.splitlines():
-            if line.startswith("# TYPE "):
-                parts = line.split()
-                if len(parts) >= 4:
-                    declared.add(parts[2])
-            if line and not line.startswith("#"):
+            if not line:
+                continue
+            if line.startswith("# HELP ") or line.startswith("# TYPE "):
+                name = line.split()[2]
+            else:
                 name = line.split("{", 1)[0].split(" ", 1)[0]
-                if name in cls.METRIC_TYPES and name not in declared:
-                    lines.append(f"# HELP {name} zprom exported {name.replace('_', ' ')}")
-                    lines.append(f"# TYPE {name} {cls.METRIC_TYPES[name]}")
-                    declared.add(name)
-            lines.append(line)
+            families.setdefault(name, []).append(line)
+        lines = []
+        for name, entries in families.items():
+            if not any(line.startswith("# TYPE ") for line in entries):
+                kind = cls.METRIC_TYPES.get(name, "counter" if name.endswith("_total") else "gauge")
+                lines.extend([f"# HELP {name} zprom {name}", f"# TYPE {name} {kind}"])
+            lines.extend(entries)
         return "\n".join(lines) + "\n"
+
 
 
 def first(values: Optional[List[str]]) -> Optional[str]:
@@ -1867,6 +1917,7 @@ def merge_config(args: argparse.Namespace, data: Dict[str, Any]) -> MonitorConfi
         selftest_interfaces=validate_positive_int(int(data.get("selftest_interfaces", args.selftest_interfaces)), "selftest_interfaces"),
         selftest_seed=int(data.get("selftest_seed", args.selftest_seed)),
         debug_console=bool(data.get("debug_console", args.debug_console)),
+        debug_api=bool(data.get("debug_api", args.debug_api)),
         policy=policy,
     )
 
@@ -1889,6 +1940,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--selftest-interfaces", type=int, default=3)
     parser.add_argument("--selftest-seed", type=int, default=1337)
     parser.add_argument("--debug-console", action="store_true")
+    parser.add_argument("--debug-api", action="store_true")
     parser.add_argument("--config")
     parser.add_argument("--min-baseline-samples", type=int, default=6)
     parser.add_argument("--spike-ratio-warn", type=float, default=2.5)
@@ -1905,7 +1957,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--flap-warn-count", type=int, default=2)
     parser.add_argument("--flap-crit-count", type=int, default=4)
     parser.add_argument("--cooldown-seconds", type=float, default=10.0)
-    parser.add_argument("--anomaly-freeze-baseline", action="store_true")
+    parser.add_argument("--anomaly-freeze-baseline", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--baseline-recovery-samples", type=int, default=12)
     parser.add_argument("--baseline-min-traffic-bps", type=float, default=1024.0)
     parser.add_argument("--health-event-max-age-seconds", type=float, default=120.0)
@@ -1931,6 +1983,7 @@ def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
 
+    os.umask(0o077)
     logging.basicConfig(
         level=logging.DEBUG if args.debug else logging.INFO,
         format="%(asctime)s %(levelname)s %(message)s",
@@ -1942,8 +1995,10 @@ def main() -> int:
         errors = ConfigurationAudit.validate_config(config)
         if errors:
             raise ValueError("; ".join(errors))
-        config.interval = adjust_runtime_interval(config)
         reader = create_reader(config)
+        if isinstance(reader, ReplayReader):
+            reader.frame_interval = config.interval
+        config.interval = adjust_runtime_interval(config)
     except Exception as exc:
         print(f"configuration error: {exc}", file=sys.stderr)
         return 1
